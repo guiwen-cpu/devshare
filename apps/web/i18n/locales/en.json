@@ -277,6 +277,7 @@
     "back": "Back",
     "all": "All",
     "close": "Close",
+    "uploadResumed": "Resumed from where the last upload stopped",
     "imageUploadHint": "Supports {types}, up to {size}"
   },
   "errors": {

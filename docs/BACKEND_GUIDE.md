@@ -816,10 +816,21 @@ const { credentials } = await sts.assumeRole(roleArn, policy, duration, sessionN
 
 1. `GET /uploads/image/config` 或 `/video/config` → 拿到 `{ enabled, maxBytes, accept }`；
 2. 检查文件大小 / 类型（体验层校验）；
-3. `POST .../sts` 拿临时凭证；
+3. 按「文件指纹」查本地有没有上次没传完的记录，有的话把首次签发的 key 一并带上，`POST .../sts` 拿临时凭证；
 4. 动态加载 `ali-oss` SDK，`multipartUpload` 直传 OSS，带进度回调；
 5. SDK 在凭证快过期时自动调 `refreshSTSToken` 续签（**必须带上原 key**）；
 6. 上传成功得到 `publicUrl + '/' + key`，把这个 URL 存进文章封面 / 课程视频字段。
+
+### 10.5.1 断点续传
+
+`multipartUpload` 每传完一片会把 checkpoint（`uploadId` + 已完成分片）回填进 `progress` 回调。前端把它按「上传类型 + 用户 id + 文件指纹（类型/体积/修改时间/文件名）」存进 `localStorage`（[uploadResume.ts](../apps/web/utils/uploadResume.ts)），刷新页面或关掉标签页后，重新选中同一个文件就能从断点接上：
+
+- 续传的关键是**对象名不能变**：请求 STS 时把记录里的 `name` 作为 `key` 带回去，服务端 `resolveKey` 复用同一个对象，会话策略才继续放行这块已上传的分片；
+- checkpoint 里的 `File` 没法序列化，持久化时剔掉，续传时把用户重新选中的文件塞回去；
+- 记录最多留 7 天，且写盘做了节流；写失败（隐私模式 / 配额满）只是失去续传能力，不影响上传本身；
+- 分片大小随文件体积放大（4GB 约 5MB 一片），把分片数压到 1000 以内，`doneParts` 序列化后不会撑爆 localStorage；
+- 续传失败（`NoSuchUpload` / `InvalidPart` / 分片 404）说明 uploadId 或分片已被 OSS 回收，丢掉记录从头传一次；其他错误照常抛出，记录留着下次再试；
+- 因此 bucket 的**未完成分片清理生命周期规则建议设在 7 天以上**（长于本地记录保留期），否则记录还在、分片先没了。
 
 > 体会一下这条链路里的分工：**后端管"规则与授权"（能不能传、传多大、传去哪），前端管"执行"（真的传输文件）**。这是现代大文件上传的标准姿势。
 

@@ -5,12 +5,50 @@ import {
   type VideoUploadConfig,
 } from '@devshare/shared'
 import { useApi } from '~/composables/useApi'
+import { useAuthStore } from '~/stores/auth'
+import {
+  clearResumeCheckpoint,
+  isStaleCheckpointError,
+  multipartPartSize,
+  readResumeCheckpoint,
+  resumePercent,
+  resumeStorageKey,
+  toResumeCheckpoint,
+  uploadFingerprint,
+  writeResumeCheckpoint,
+  type CheckpointStore,
+  type ResumeCheckpoint,
+} from '~/utils/uploadResume'
 import { isAllowedVideoMime } from '~/utils/video'
+
+/// 续传记录的落盘节流：4GB 文件也有上千个分片，逐片写 localStorage 反而拖慢上传
+const CHECKPOINT_SAVE_INTERVAL_MS = 1500
+
+/// 一次上传的续传上下文：本地记录的位置 + 上次留下的进度（可能没有）
+interface ResumeTarget {
+  storageKey: string
+  checkpoint: ResumeCheckpoint | null
+}
 
 export function useUpload() {
   const api = useApi()
   const i18n = useI18n()
   const toast = useToast()
+
+  /// 只有浏览器才有 localStorage；这些函数只在点击上传后调用，SSR 阶段碰不到
+  function resumeStore(): CheckpointStore | null {
+    return typeof localStorage === 'undefined' ? null : localStorage
+  }
+
+  /**
+   * 按「上传类型 + 当前用户 + 文件指纹」定位一条本地续传记录。
+   * 带上用户 id 是为了同一台机器上换账号登录时，两边不会互相接上对方的半截文件。
+   */
+  function prepareResume(kind: 'image' | 'video', file: File): ResumeTarget {
+    const owner = String(useAuthStore().user?.id ?? '')
+    const storageKey = resumeStorageKey(kind, uploadFingerprint(file, owner))
+    return { storageKey, checkpoint: readResumeCheckpoint(resumeStore(), storageKey, Date.now()) }
+  }
 
   /// 图片上传配置（登录即可读）：是否启用 / 体积上限 / 允许格式
   function fetchImageConfig(): Promise<ImageUploadConfig> {
@@ -27,8 +65,13 @@ export function useUpload() {
    * 文件体不经过 Node 与 nginx，所以上限只取决于 OSS 策略，不受 nginx client_max_body_size
    * 与 multer 内存缓冲限制；SDK 还会给出进度、失败重试，并在凭证快过期时自动续签。
    * 图片与视频走的是同一段逻辑，只有签凭证的接口不同。
+   *
+   * 断点续传：SDK 的 multipartUpload 接受 checkpoint（uploadId + 已完成分片），
+   * 并在每传完一片时把它回填进 progress 回调。这里把这个 checkpoint 按文件指纹存进
+   * localStorage，刷新 / 关页面后用户重新选中同一个文件，就能从断点接着传。
    */
   async function putToOss(
+    target: ResumeTarget,
     stsEndpoint: string,
     sts: OssUploadSts,
     mimetype: string,
@@ -38,6 +81,17 @@ export function useUpload() {
     // SDK 体积不小（min 版 gzip 后仍有 170KB+），只有真的上传时才用得上，
     // 动态 import 让它单独成 chunk，不进首屏
     const { default: OSS } = await import('ali-oss')
+
+    const store = resumeStore()
+    const { storageKey } = target
+    // 对象名或体积对不上就不能续：分片号是按体积切的，接错文件会拼出一个坏对象
+    const resume =
+      target.checkpoint &&
+      target.checkpoint.name === sts.key &&
+      target.checkpoint.fileSize === file.size
+        ? target.checkpoint
+        : null
+    if (target.checkpoint && !resume) clearResumeCheckpoint(store, storageKey)
 
     const client = new OSS({
       region: sts.region,
@@ -63,17 +117,51 @@ export function useUpload() {
       refreshSTSTokenInterval: 300_000,
     })
 
-    // multipartUpload：分片并行上传，progress 回调参数是 0~1 的完成比例（收尾时补 1）。
-    // 小于 100KB 的文件 SDK 会直接走一次 put，图片基本都落在这一档。
-    await client.multipartUpload(sts.key, file, {
-      // Content-Type 由 SDK 从 mime 推导；缓存头只能通过 headers 带（对象元数据在请求里写入）
-      mime: mimetype,
-      headers: { 'Cache-Control': UPLOAD_CACHE_CONTROL },
-      progress: (percent: number) => {
-        if (onProgress) onProgress(Math.round(percent * 100))
-      },
-    })
+    let lastSavedAt = 0
 
+    /// progress 每传完一片回调一次：节流后把最新 checkpoint 落盘，刷新页面才有得续
+    function track(checkpoint: unknown) {
+      const now = Date.now()
+      if (lastSavedAt && now - lastSavedAt < CHECKPOINT_SAVE_INTERVAL_MS) return
+      const next = toResumeCheckpoint(checkpoint)
+      // 只认属于本次对象的记录，别把别的上传写进这个位置
+      if (!next || next.name !== sts.key) return
+      lastSavedAt = now
+      writeResumeCheckpoint(store, storageKey, next, now)
+    }
+
+    // multipartUpload：分片并行上传，progress 回调第一个参数是 0~1 的完成比例（收尾时补 1）。
+    // 小于 100KB 的文件 SDK 会直接走一次 put（此时没有 checkpoint），图片基本都落在这一档。
+    async function run(from: ResumeCheckpoint | null): Promise<void> {
+      lastSavedAt = 0
+      await client.multipartUpload(sts.key, file, {
+        // Content-Type 由 SDK 从 mime 推导；缓存头只能通过 headers 带（对象元数据在请求里写入）
+        mime: mimetype,
+        headers: { 'Cache-Control': UPLOAD_CACHE_CONTROL },
+        // 分片大小跟着文件走：4GB 也从 4096 片压到 1000 片以内，记录更小
+        partSize: multipartPartSize(file.size),
+        // 续传时 SDK 从 checkpoint 取 file / uploadId / doneParts，
+        // 用户重新选中的文件要在这里塞回去
+        ...(from ? { checkpoint: { ...from, file } } : {}),
+        progress: (percent: number, checkpoint: unknown) => {
+          track(checkpoint)
+          if (onProgress) onProgress(Math.round(percent * 100))
+        },
+      })
+    }
+
+    try {
+      // 续传起点不是 0：让进度条直接从上次的位置开始，而不是先闪一下 0%
+      if (resume && onProgress) onProgress(resumePercent(resume))
+      await run(resume)
+    } catch (error) {
+      // uploadId 过期 / 分片被生命周期清掉：记录已经没有意义，丢掉从头传一次
+      if (!resume || !isStaleCheckpointError(error)) throw error
+      clearResumeCheckpoint(store, storageKey)
+      await run(null)
+    }
+
+    clearResumeCheckpoint(store, storageKey)
     if (onProgress) onProgress(100)
     return sts.publicUrl + '/' + sts.key
   }
@@ -98,10 +186,17 @@ export function useUpload() {
       throw new Error('UPLOAD_TOO_LARGE')
     }
 
-    const sts = await api.post<OssUploadSts>('/uploads/image/sts', { mimetype: file.type })
+    const target = prepareResume('image', file)
+    if (target.checkpoint) toast.info(i18n.t('common.uploadResumed'))
+    const sts = await api.post<OssUploadSts>('/uploads/image/sts', {
+      mimetype: file.type,
+      // 有半截文件就把首次签发的对象名带回去：服务端会把凭证继续钉在同一个 key 上，
+      // 否则续的是新对象，之前传完的分片就白传了
+      key: target.checkpoint?.name,
+    })
 
     try {
-      return await putToOss('/uploads/image/sts', sts, file.type, file, onProgress)
+      return await putToOss(target, '/uploads/image/sts', sts, file.type, file, onProgress)
     } catch (error) {
       toast.error(i18n.t('common.error'))
       throw error
@@ -131,10 +226,16 @@ export function useUpload() {
       throw new Error('UPLOAD_TOO_LARGE')
     }
 
-    const sts = await api.post<OssUploadSts>('/uploads/video/sts', { mimetype: file.type })
+    const target = prepareResume('video', file)
+    if (target.checkpoint) toast.info(i18n.t('common.uploadResumed'))
+    const sts = await api.post<OssUploadSts>('/uploads/video/sts', {
+      mimetype: file.type,
+      // 同上：续传必须复用首次签发的对象名
+      key: target.checkpoint?.name,
+    })
 
     try {
-      return await putToOss('/uploads/video/sts', sts, file.type, file, onProgress)
+      return await putToOss(target, '/uploads/video/sts', sts, file.type, file, onProgress)
     } catch (error) {
       toast.error(i18n.t('common.error'))
       throw error

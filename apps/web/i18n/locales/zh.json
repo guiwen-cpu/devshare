@@ -277,6 +277,7 @@
     "back": "返回",
     "all": "全部",
     "close": "关闭",
+    "uploadResumed": "已从上次中断处继续上传",
     "imageUploadHint": "支持 {types}，不超过 {size}"
   },
   "errors": {
