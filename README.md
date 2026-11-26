@@ -36,28 +36,39 @@ docs/     # PRD、设计规范、部署手册
 
 ## 本地开发
 
-要求：Node ≥ 22.12、pnpm ≥ 10。若本机用 nvm-windows，在**管理员终端**执行 `nvm use 22.14.0` 切换（本文档开发时安装于 `D:\node22` 亦可直接使用）。
+要求：Node ≥ 22.12、pnpm ≥ 10。Windows 可使用 nvm-windows，macOS / Linux 可使用 nvm；使用 nvm 时执行 `nvm use 22.14.0` 切换 Node 版本。
+
+先根据操作系统完成 Node 切换和环境变量初始化。
+
+**Windows（PowerShell）**
 
 ```powershell
-# 0.（Windows）让终端使用 Node 22（若 `node -v` 仍是 v16）
+# 0. 让终端使用 Node 22（若 `node -v` 仍是旧版本）
 $env:Path = 'D:\node22;' + $env:Path
 node -v   # 应输出 v22.x
 
-# 1. 安装依赖
+# 1. 准备环境变量（先复制 .env，再启动容器）
+Copy-Item .env.example .env                    # 仓库根目录环境变量
+Copy-Item apps/api/.env.example apps/api/.env  # API 本地环境变量（已 gitignore）
+```
+
+**macOS / Linux（Bash / Zsh）**
+
+```bash
+# 0. 使用 nvm 切换 Node 22（未安装 nvm 时跳过，确保 node -v 为 v22.x）
+nvm use 22.14.0
+node -v
+
+# 1. 准备环境变量（先复制 .env，再启动容器）
+cp .env.example .env
+cp apps/api/.env.example apps/api/.env
+```
+
+环境变量准备完成后，在仓库根目录执行以下通用步骤：
+
+```bash
+# 2. 安装依赖
 pnpm install
-
-# 2. 准备环境变量（先复制 .env，再启动容器）
-# PowerShell 用 Copy-Item，Git Bash 用 cp
-Copy-Item .env.example .env                          # 仓库根目录环境变量
-Copy-Item apps/api/.env.example apps/api/.env        # API 本地环境变量（已 gitignore）
-# cp .env.example .env
-# cp apps/api/.env.example apps/api/.env
-
-# 注意：如果修改了根 .env 里的 POSTGRES_PASSWORD，
-# 必须同步修改 apps/api/.env 里 DATABASE_URL 的密码，否则数据库认证失败
-
-# 注意：图片 / 视频上传走浏览器直传阿里云 OSS（没有本地磁盘兜底），
-# 本地要验收上传需在 .env 填好 OSS_* 与 OSS_STS_ROLE_ARN，详见 docs/LOCAL_DEV.md
 
 # 3. 启动依赖（PostgreSQL / Redis / Meilisearch）
 docker compose up -d postgres redis meilisearch
@@ -70,6 +81,10 @@ pnpm --filter @devshare/api prisma:seed
 # 5. 同时启动前后端（web: 3000 / api: 3001）
 pnpm dev
 ```
+
+如果修改了根 `.env` 里的 `POSTGRES_PASSWORD`，必须同步修改 `apps/api/.env` 里 `DATABASE_URL` 的密码，否则数据库认证失败。
+
+图片 / 视频上传走浏览器直传阿里云 OSS（没有本地磁盘兜底）。本地要验收上传，需在 `.env` 填好 `OSS_*` 与 `OSS_STS_ROLE_ARN`，详见 `docs/LOCAL_DEV.md`。
 
 浏览器本地访问 `http://localhost:3000`，API 文档在 `http://localhost:3001/api/docs`。
 
