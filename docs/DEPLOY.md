@@ -75,6 +75,9 @@ sudo systemctl enable --now docker
 > `NUXT_PUBLIC_SITE_URL_*` 用于构建期写入 Nuxt public config（客户端包会内联该值），
 > 必须与服务器 `.env.staging` / `.env.prod` 中的 `NUXT_PUBLIC_SITE_URL` 保持一致。
 
+AI 代码审查还需要配置仓库级 Secret `DEEPSEEK_API_KEY`（或 `ANTHROPIC_AUTH_TOKEN`；可选变量 `AI_REVIEW_MODEL`），
+以及 skill 变更审核所需的 CODEOWNERS / 分支保护规则，详见 [AI_REVIEW.md](AI_REVIEW.md)。
+
 ## 4. 服务器首次初始化（一次性）
 
 ```bash

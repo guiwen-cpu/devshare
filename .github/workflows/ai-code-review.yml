@@ -1,0 +1,185 @@
+# =====================================================================
+# ai-code-review.yml —— 每个 PR 自动执行前端代码审查
+#
+# 整体流程：
+#   PR 事件 → checkout base → 安装 Claude Code → GitHub API 拉取 diff
+#   → 组装 prompt → 调 DeepSeek 审查 → 回写 PR 评论
+#
+# 设计要点：
+#   1. 使用 pull_request_target，保证 fork PR 也能拿到仓库 Secret；
+#   2. 只 checkout base 分支，PR 代码不会被下载或执行；
+#   3. PR diff 通过 GitHub API 获取，只把 diff 交给 Claude Code；
+#   4. 固定使用 base 分支的 frontend-code-review skill，防止 PR 改规则绕过审查；
+#   5. Claude Code 通过 DeepSeek 的 Anthropic 兼容端点调用，禁用工具并只读运行；
+#   6. 审查结果更新到 PR 评论；
+#   7. 中间文件统一放在 $RUNNER_TEMP/ai-review，不污染工作区，也不会被上传成产物。
+# =====================================================================
+
+name: AI Code Review
+
+on:
+  # pull_request_target 在 base 分支上下文运行，因此能读取仓库 Secret；
+  # 配合下面只 checkout base，PR 中的代码不会在 runner 上执行。
+  # 事件类型覆盖：新开 PR、推送新 commit、重新打开、草稿转为可审查。
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  # 同一个 PR 同时只跑一个审查。新提交到来时取消上一轮，
+  # 避免旧结果覆盖新结果，也避免浪费模型额度。
+  group: ai-code-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  # 最小权限：
+  #   contents: read       —— checkout base 分支
+  #   pull-requests: write —— 创建/更新 PR 评论
+  #   issues: write        —— PR 评论实际走 issues comments API
+  # 不授予 contents: write，确保该 workflow 无法改动仓库内容。
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    name: frontend-code-review
+    runs-on: ubuntu-latest
+    # 单次审查最多 20 分钟，防止模型请求卡住时长期占用 runner。
+    timeout-minutes: 20
+
+    steps:
+      # 安全边界 1：只取 base 分支的提交。
+      # 这样工作区中的 .codex/skills 一定是已合入版本，PR 无法修改规则绕过审查。
+      # persist-credentials: false 避免后续步骤从 git 配置里拿到 token。
+      - name: Checkout base branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      # 后面的 build-prompt.mjs / post-comment.mjs 只用 Node 内置模块，
+      # 因此这里只安装 Node，不需要 pnpm install 项目依赖。
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      # 固定 Claude Code 版本，避免上游发版导致审查行为漂移；升级时显式改这里。
+      - name: Install Claude Code
+        run: npm install --global @anthropic-ai/claude-code@2.1.326
+
+      # 安全边界 2：用 GitHub API 拉 diff，而不是 checkout PR head。
+      # PR 里的脚本、依赖和 workflow 都不会在 runner 上执行，只有纯文本 diff 会进入 prompt。
+      # 本步骤产出三个文件：
+      #   pr.diff           —— 完整 unified diff
+      #   changed-files.txt —— 变更文件清单及增删行数
+      #   pr-title.txt      —— PR 标题，帮助模型理解变更意图
+      - name: Fetch PR diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # -e：任一命令失败立即退出；-u：引用未定义变量即报错；
+          # -o pipefail：管道中任一环节失败都算本行失败。
+          set -euo pipefail
+
+          # 中间文件统一放在 runner 的临时目录，任务结束后自动清理。
+          mkdir -p "$RUNNER_TEMP/ai-review"
+
+          # 取完整 diff：Accept 头让 GitHub 直接返回 diff 文本，而不是 JSON。
+          gh api \
+            -H "Accept: application/vnd.github.v3.diff" \
+            "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
+            > "$RUNNER_TEMP/ai-review/pr.diff"
+
+          # 取变更文件列表：--paginate 保证文件数超过一页时也能取全。
+          # jq 输出制表符分隔的「状态 / 文件名 / 新增行数 / 删除行数」，便于 prompt 阅读。
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+            --jq '.[] | "\(.status)\t\(.filename)\t+\(.additions)\t-\(.deletions)"' \
+            > "$RUNNER_TEMP/ai-review/changed-files.txt"
+
+          # 单独保存标题。用 printf 而不是 echo，标题以 -n 等字符开头也不会被当成参数。
+          printf '%s\n' "$PR_TITLE" > "$RUNNER_TEMP/ai-review/pr-title.txt"
+
+      # 把 base 分支的 skill 规则、diff、文件清单和标题拼成一次性的审查 prompt。
+      # MAX_DIFF_CHARS 限制交给模型的 diff 长度，超出时脚本会截断并在 prompt 中注明。
+      - name: Build review prompt
+        env:
+          # 规则文件路径：必须在 base 分支工作区内，确保 PR 无法篡改本次审查规则。
+          SKILL_PATH: .codex/skills/frontend-code-review/SKILL.md
+          # 上一步在 $RUNNER_TEMP 下生成的三个输入文件。
+          DIFF_PATH: ${{ runner.temp }}/ai-review/pr.diff
+          FILES_PATH: ${{ runner.temp }}/ai-review/changed-files.txt
+          TITLE_PATH: ${{ runner.temp }}/ai-review/pr-title.txt
+          # 生成的 prompt 路径，以及允许进入 prompt 的 diff 字符上限。
+          PROMPT_PATH: ${{ runner.temp }}/ai-review/prompt.md
+          MAX_DIFF_CHARS: '120000'
+        run: node scripts/ai-review/build-prompt.mjs
+
+      # 用 DeepSeek 的 Anthropic 兼容端点驱动 Claude Code。
+      # Claude Code 会读取 ANTHROPIC_* 变量；这里把所有模型别名都指向同一个模型，
+      # 避免它在内部切换模型时请求不存在的名称。
+      # 仓库变量 AI_REVIEW_MODEL 可覆盖默认模型，不配置时使用 deepseek-flash[1m]。
+      - name: Run DeepSeek review
+        env:
+          # DeepSeek 的 Anthropic 兼容端点。Claude Code 会读取这些变量。
+          ANTHROPIC_BASE_URL: https://api.deepseek.com/anthropic
+          # 优先使用 DEEPSEEK_API_KEY，兼容历史配置的 ANTHROPIC_AUTH_TOKEN。
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.DEEPSEEK_API_KEY || secrets.ANTHROPIC_AUTH_TOKEN }}
+          ANTHROPIC_MODEL: "${{ vars.AI_REVIEW_MODEL || 'deepseek-flash[1m]' }}"
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "${{ vars.AI_REVIEW_MODEL || 'deepseek-flash[1m]' }}"
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "${{ vars.AI_REVIEW_MODEL || 'deepseek-flash[1m]' }}"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: deepseek-flash
+          CLAUDE_CODE_SUBAGENT_MODEL: deepseek-flash
+          CLAUDE_CODE_EFFORT_LEVEL: max
+          # [1m] 表示 1M 上下文窗口；把自动压缩窗口设大，减少长 diff 被提前压缩。
+          CLAUDE_CODE_AUTO_COMPACT_WINDOW: '786432'
+          # 关闭 ANSI 颜色，保证写入 PR 评论的 Markdown 不含转义码。
+          NO_COLOR: '1'
+          PROMPT_PATH: ${{ runner.temp }}/ai-review/prompt.md
+          REVIEW_PATH: ${{ runner.temp }}/ai-review/review.md
+        run: |
+          set -euo pipefail
+
+          # Secret 缺失时直接失败，并给出可操作的错误信息，避免把空 token 发给 API。
+          if [ -z "${ANTHROPIC_AUTH_TOKEN:-}" ]; then
+            echo "::error::缺少仓库 Secret DEEPSEEK_API_KEY（或 ANTHROPIC_AUTH_TOKEN），无法执行 AI 审查。"
+            exit 1
+          fi
+
+          # 逐项含义：
+          #   --print                  非交互模式：从 stdin 读 prompt，输出到 stdout
+          #   --output-format text     纯文本输出，便于原样贴进 PR 评论
+          #   --no-session-persistence 不保存会话，runner 用完即弃
+          #   --disable-slash-commands 禁用斜杠命令，降低 prompt 注入风险
+          #   --tools ""               禁用全部工具：不读写文件、不执行命令
+          # stdin 传入 prompt，stdout 写入 review.md，供下一步发布。
+          claude \
+            --print \
+            --output-format text \
+            --no-session-persistence \
+            --disable-slash-commands \
+            --tools "" \
+            < "$PROMPT_PATH" > "$REVIEW_PATH"
+
+      # 把 review.md 发布为 PR 评论；脚本通过隐藏标记找到已有评论并更新，
+      # 因此同一 PR 多次 push 不会刷出一堆重复评论。
+      # 脚本还会脱敏 token、按评论长度上限截断，并把结果写入 Step Summary。
+      - name: Post review comment
+        env:
+          # GITHUB_TOKEN 用于调用 GitHub REST API；HEAD_SHA 用于标注评论对应的提交。
+          GITHUB_TOKEN: ${{ github.token }}
+          # 这两个变量只用于脱敏：脚本会把 review 中出现的密钥替换为 [REDACTED]。
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY || secrets.ANTHROPIC_AUTH_TOKEN }}
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.DEEPSEEK_API_KEY || secrets.ANTHROPIC_AUTH_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEW_PATH: ${{ runner.temp }}/ai-review/review.md
+          # RUN_URL 会作为「运行日志」链接附在评论底部。
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/ai-review/post-comment.mjs

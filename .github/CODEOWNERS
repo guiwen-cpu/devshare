@@ -1,0 +1,8 @@
+# 修改 AI 审查规则或其执行链路时，需要仓库维护者审核。
+# 生效前提：Settings → Branches 中开启 Require review from Code Owners。
+
+/.codex/skills/frontend-code-review/SKILL.md @guiwen-cpu
+/.github/workflows/ai-code-review.yml @guiwen-cpu
+/.github/workflows/skill-review-gate.yml @guiwen-cpu
+/scripts/ai-review/ @guiwen-cpu
+/.github/CODEOWNERS @guiwen-cpu

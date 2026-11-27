@@ -1,0 +1,75 @@
+# =====================================================================
+# skill-review-gate.yml —— frontend-code-review 规则变更门禁
+#
+# 只要 PR 修改了 .codex/skills/frontend-code-review/SKILL.md，
+# 就必须有仓库维护者（admin/maintain）针对当前最新提交的 approving review。
+#
+# 注意：这个 job 只是“可见的检查”。要真正阻止合并，还需要在
+# Settings → Branches 中把 Skill change review gate 设为 required status check，
+# 并开启 Require review from Code Owners。
+# =====================================================================
+
+name: Skill Change Review Gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+concurrency:
+  group: skill-review-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  gate:
+    name: Skill change review gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Require maintainer approval for skill changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
+            --jq '.[].filename' > "$RUNNER_TEMP/changed-files.txt"
+
+          if ! grep -Fxq '.codex/skills/frontend-code-review/SKILL.md' "$RUNNER_TEMP/changed-files.txt"; then
+            echo "本次 PR 未修改 frontend-code-review skill，门禁通过。"
+            exit 0
+          fi
+
+          HEAD_SHA=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
+
+          gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
+            --jq ".[] | select(.state == \"APPROVED\" and .commit_id == \"${HEAD_SHA}\" and .user.type != \"Bot\") | .user.login" \
+            | sort -u > "$RUNNER_TEMP/approvers.txt"
+
+          if [ ! -s "$RUNNER_TEMP/approvers.txt" ]; then
+            echo "::error::本 PR 修改了 frontend-code-review SKILL.md，但当前最新提交还没有 approving review。"
+            exit 1
+          fi
+
+          while IFS= read -r user; do
+            [ -z "$user" ] && continue
+            permission=$(gh api "repos/${REPO}/collaborators/${user}/permission" \
+              --jq '.permission' 2>/dev/null || true)
+            case "$permission" in
+              admin|maintain)
+                echo "已获得仓库维护者 @${user}（${permission}）针对当前最新提交的审核。"
+                exit 0
+                ;;
+            esac
+          done < "$RUNNER_TEMP/approvers.txt"
+
+          echo "::error::本 PR 修改了 frontend-code-review SKILL.md，但没有仓库维护者（admin/maintain）针对当前最新提交的 approving review。"
+          exit 1

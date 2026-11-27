@@ -50,6 +50,7 @@ DevShare（技享）monorepo：Nuxt 4 前端 + NestJS 后端 + PostgreSQL / Redi
 - **除非明确要求，不要 `git commit`，也不要新建分支。**
 - 提交信息遵循 `docs/GIT_CONVENTION.md`（Conventional Commits，`<type>(<scope>): <subject>`，中文描述、末尾不加句号）；`husky` + `commitlint` 会拦截不合规的信息。
 - `pre-commit` 由 `lint-staged` 自动对暂存文件跑 prettier + eslint；`pnpm-lock.yaml` 在 `.prettierignore` 里，不要格式化。
+- `.codex/skills/frontend-code-review/SKILL.md` 是 PR 自动审查规则；修改它必须经过仓库维护者审核（`CODEOWNERS` + `Skill change review gate`）。
 
 ## 文档
 

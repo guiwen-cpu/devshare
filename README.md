@@ -102,6 +102,11 @@ pnpm dev
 
 本地启动 api 后访问 `http://localhost:3001/api/docs`（Swagger UI）。
 
+## CI
+
+- PR 会自动执行 `Lint & Test` 和 `AI Code Review`；AI 审查通过 Claude Code + DeepSeek 只读取本次 diff，并调用 `.codex/skills/frontend-code-review/SKILL.md`。
+- 修改该 skill 需要仓库维护者审核（`CODEOWNERS` + `Skill change review gate`），详见 [docs/AI_REVIEW.md](docs/AI_REVIEW.md)。
+
 ## 部署
 
 阿里云部署全流程（域名、备案、ECS、OSS、CDN、ACR）见 [docs/DEPLOY.md](docs/DEPLOY.md)。
@@ -115,4 +120,5 @@ pnpm dev
 - [文章正文 XSS 防线（Markdown 白名单净化）](docs/MARKDOWN_XSS.md)
 - [本地开发启动指南](docs/LOCAL_DEV.md)
 - [开发问题汇总（踩坑记录）](docs/PITFALLS.md)
+- [AI 代码审查（PR diff）](docs/AI_REVIEW.md)
 - [部署手册](docs/DEPLOY.md)
